@@ -1,6 +1,6 @@
-import { Injectable, inject, Injector, runInInjectionContext, Signal, signal } from '@angular/core';
+import { Injectable, InjectionToken, inject, Injector, runInInjectionContext, Signal, signal } from '@angular/core';
 import { toSignal, toObservable } from '@angular/core/rxjs-interop';
-import { BehaviorSubject, from, Observable, of, combineLatest, forkJoin } from 'rxjs';
+import { BehaviorSubject, from, Observable, of, combineLatest, forkJoin, throwError } from 'rxjs';
 
 import { filter, map, reduce, switchMap, take, tap } from 'rxjs/operators';
 import dayjs from 'dayjs';
@@ -11,15 +11,81 @@ import { AirportService } from './airport.service';
 import { flightDistance } from '../pipes/flightDistancePipe';
 import { AeroAPITrackResponse, UpdateType } from '../models/aeroapi';
 
-import { Database, ref, set, push } from '@angular/fire/database';
+import { Database, ref, set, push, update, get, runTransaction } from '@angular/fire/database';
 import { Auth, authState, User } from '@angular/fire/auth';
 import { listVal, objectVal } from 'rxfire/database';
+import { mergeFlightChanges, flightWriteValues, flightWriteContext, FlightWriteContext } from './flight-write';
+import { flightsAreDuplicates } from './myflightradar24';
 
 export const enum SaveResultType { CREATED, UPDATED }
 
 export class SaveResult {
   flightId!: string;
   type!: SaveResultType;
+}
+
+export interface BulkImportResult {
+  imported: number;
+  skipped: number;
+  flightIds: string[];
+}
+
+export interface AllocatedImportFlight {
+  flight: Flight;
+  key: string;
+}
+
+interface MyFr24DatabaseOperations {
+  ref(database: Database, path: string): any;
+  push(reference: any): { key: string | null };
+  runTransaction(
+    reference: any,
+    update: (currentValue: any) => any,
+    options: { applyLocally: boolean }
+  ): Promise<{ committed: boolean; snapshot: { val(): any } }>;
+}
+
+export const MYFR24_DATABASE_OPERATIONS = new InjectionToken<MyFr24DatabaseOperations>('MYFR24_DATABASE_OPERATIONS', {
+  providedIn: 'root',
+  factory: () => ({ ref, push, runTransaction })
+});
+
+export function applyMyFr24ImportTransaction(
+  currentValue: any,
+  allocated: readonly AllocatedImportFlight[],
+  userId: string
+): any | undefined {
+  const current = currentValue || {};
+  const storedFlights = Object.values(current.flights || {}) as Flight[];
+  const imports = { ...(current.imports?.myflightradar24 || {}) };
+  const nextFlights = { ...(current.flights || {}) };
+  const accepted: Flight[] = [];
+
+  for (const item of allocated) {
+    const metadata = item.flight.importMetadata!;
+    if (imports[metadata.sourceKey]) continue;
+    if ([...storedFlights, ...accepted].some(existing =>
+      !existing._deleted && flightsAreDuplicates(item.flight, existing))) continue;
+
+    const importedAt = metadata.importedAt || new Date().toISOString();
+    const value = flightWriteValues({
+      ...item.flight,
+      _id: item.key,
+      user: userId,
+      created: importedAt as unknown as Date,
+      needsAutocomplete: false,
+      importMetadata: { ...metadata, importedAt, suppressInitialEnrichment: true }
+    }) as unknown as Flight;
+    nextFlights[item.key] = value;
+    imports[metadata.sourceKey] = { flightId: item.key, importedAt };
+    accepted.push(value);
+  }
+  if (!accepted.length) return;
+  return {
+    ...current,
+    flights: nextFlights,
+    imports: { ...(current.imports || {}), myflightradar24: imports }
+  };
 }
 
 @Injectable({
@@ -99,6 +165,7 @@ export class FlightsService {
   private auth = inject(Auth);
   private user = null as User | null;
   private db = inject(Database);
+  private myFr24Database = inject(MYFR24_DATABASE_OPERATIONS);
   private injector = inject(Injector);
 
   constructor() {
@@ -383,6 +450,7 @@ export class FlightsService {
    */
   recalculateFlightData(flight: Flight): Observable<boolean> {
     console.log('Recalculating flight data for', flight._id);
+    const expected = flightWriteContext(flight);
 
     // 1. Recalculate Duration
     if (flight.departureTime && flight.arrivalTime) {
@@ -413,12 +481,15 @@ export class FlightsService {
             }
           }
           // Save the updated flight
-          return this.saveFlight(flight).pipe(map(result => !!result));
+          return this.saveFlight(flight, {
+            durationMilliseconds: flight.durationMilliseconds,
+            distance: flight.distance
+          }, expected).pipe(map(result => !!result));
         })
       );
     } else {
       // Just save if airports are missing (though distance won't be calculated)
-      return this.saveFlight(flight).pipe(map(result => !!result));
+      return this.saveFlight(flight, { durationMilliseconds: flight.durationMilliseconds }, expected).pipe(map(result => !!result));
     }
   }
 
@@ -429,28 +500,70 @@ export class FlightsService {
     return Math.round((12742 * Math.asin(Math.sqrt(a)))); // 2 * R; R = 6371 km
   }
 
-  saveFlight(_flight: Flight): Observable<SaveResult | null> {
-    // console.log('Saving Flight', _flight);
+  saveFlight(flight: Flight, changes: Partial<Flight> = flight, expected?: FlightWriteContext): Observable<SaveResult | null> {
     const user = this.user;
     if (!user) {
-      return of(null);
+      return throwError(() => new Error('Sign in before saving a flight.'));
     }
-    const flight = clearFlight(_flight);
+
     return runInInjectionContext(this.injector, () => {
-      if (!!flight._objectReference) {
-        const flightRef = ref(this.db, flight._objectReference);
-        return from(set(flightRef, flight)).pipe(
-          map(() => ({ flightId: flight._id, type: SaveResultType.UPDATED } as SaveResult))
+      if (flight._id) {
+        const flightId = flight._id;
+        const flightRef = ref(this.db, `users/${user.uid}/flights/${flightId}`);
+        let conflict = '';
+        return from(get(flightRef)).pipe(
+          switchMap(() => runInInjectionContext(this.injector, () =>
+            from(runTransaction(flightRef, current => {
+              const result = mergeFlightChanges(current, changes, expected);
+              conflict = result.error ?? '';
+              return result.flight;
+            }, { applyLocally: false }))
+          )),
+          map(result => {
+            if (!result.committed) throw new Error(conflict || 'The flight could not be saved. Please try again.');
+            return { flightId, type: SaveResultType.UPDATED };
+          })
         );
       } else {
         const newFlightRef = push(ref(this.db, `users/${user.uid}/flights`));
-        flight._id = newFlightRef.key;
-        return from(set(newFlightRef, flight)).pipe(
-          map(() => ({ flightId: flight._id, type: SaveResultType.CREATED } as SaveResult))
+        const flightId = newFlightRef.key!;
+        return from(set(newFlightRef, flightWriteValues({ ...flight, _id: flightId }))).pipe(
+          map(() => ({ flightId, type: SaveResultType.CREATED }))
         );
       }
-    })
-      ;
+    });
+  }
+
+  bulkImportMyFlightradar24(flights: readonly Flight[]): Observable<BulkImportResult> {
+    const user = this.user;
+    if (!user) return throwError(() => new Error('Sign in before importing flights.'));
+    if (!flights.length) return of({ imported: 0, skipped: 0, flightIds: [] });
+    if (flights.some(flight => flight.importMetadata?.source !== 'myflightradar24' ||
+      !flight.importMetadata.sourceKey)) {
+      return throwError(() => new Error('Every imported flight needs myFlightradar24 source metadata.'));
+    }
+
+    return runInInjectionContext(this.injector, () => {
+      const userRef = this.myFr24Database.ref(this.db, `users/${user.uid}`);
+      const allocated = flights.map(flight => ({
+        flight,
+        key: this.myFr24Database.push(
+          this.myFr24Database.ref(this.db, `users/${user.uid}/flights`)
+        ).key!
+      }));
+      return from(this.myFr24Database.runTransaction(userRef,
+        currentValue => applyMyFr24ImportTransaction(currentValue, allocated, user.uid),
+        { applyLocally: false })).pipe(
+        map(result => {
+          if (!result.committed) return { imported: 0, skipped: flights.length, flightIds: [] };
+          const stored = result.snapshot.val()?.flights || {};
+          const flightIds = allocated
+            .filter(item => stored[item.key]?.importMetadata?.sourceKey === item.flight.importMetadata?.sourceKey)
+            .map(item => item.key);
+          return { imported: flightIds.length, skipped: flights.length - flightIds.length, flightIds };
+        })
+      );
+    });
   }
 
   /**
@@ -463,12 +576,11 @@ export class FlightsService {
     }
 
     return runInInjectionContext(this.injector, () => {
-      flight._deleted = true;
       const flightRef = flight._objectReference
         ? ref(this.db, flight._objectReference)
         : ref(this.db, `users/${user.uid}/flights/${flight._id}`);
 
-      return from(set(flightRef, flight)).pipe(
+      return from(update(flightRef, { _deleted: true })).pipe(
         map(() => true)
       );
     });
@@ -490,11 +602,10 @@ export class FlightsService {
 
     return runInInjectionContext(this.injector, () => {
       const deleteOperations = incompleteFlightsList.map(flight => {
-        flight._deleted = true;
         const flightRef = flight._objectReference
           ? ref(this.db, flight._objectReference)
           : ref(this.db, `users/${user.uid}/flights/${flight._id}`);
-        return from(set(flightRef, flight));
+        return from(update(flightRef, { _deleted: true }));
       });
 
       return forkJoin(deleteOperations).pipe(
@@ -624,17 +735,6 @@ export class FlightsService {
   }
 
 }
-
-const clearFlight = (flight: Flight) => {   // Clear any undefined values
-  (Object.keys(flight) as (keyof Flight)[]).forEach(
-    key => {
-      if (!flight[key]) {
-        (flight as any)[key] = null;
-      }
-    }
-  );
-  return flight;
-};
 
 const flightsSortFn = (a: Flight, b: Flight) => {
   if ((a.departureTime && !b.departureTime) || a.departureTime < b.departureTime) {
